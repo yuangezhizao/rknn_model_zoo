@@ -1,0 +1,141 @@
+# rknn_model_zoo — Cloud Agent 环境镜像（官方镜像方案 / 备选；environment.json 默认引用自建 Dockerfile）
+#
+# 目标：把开发环境「代码化」，不依赖任何人的个人快照（Personal snapshot）；提供一个基于 Luckfox 官方镜像的备选环境。启用方式：把 .cursor/environment.json 的 build.dockerfile 从 "Dockerfile" 改为 "Dockerfile.luckfox_pico" 即可。
+#
+# 说明：
+# - Cloud Agent 本身就运行在「一个容器」里；本 Dockerfile 只是「声明这个容器长什么样」，并非 docker-in-docker。本仓安装 Tailscale，Agent Run 使用 kernel 模式（luckfox_pico_lvgl_example 仓 docs/superpowers/specs/2026-10-06-lvgl-example-cloudagent-align-luckfox-pico-design.md §3.2；理由见 luckfox-pico 08-30 spec §2.1）；Cursor 官方 userspace 路径只作回退。
+# - 基于 Luckfox 官方镜像 luckfoxtech/luckfox_pico:1.0（Ubuntu 22.04）：官方《Docker 环境下编译镜像》即用此镜像，已内置 SDK 编译所需 apt 依赖（cmake / gcc-g++ multilib / bison / flex / device-tree-compiler / python3 等）并已含 git。
+# - ⚠️ 本仓是 airockchip/rknn_model_zoo 的 fork，不是 SDK：FROM 自带的 Python 3.10 不用于 toolkit；本文件与 .cursor/Dockerfile 一样从 yuangezhizao/rknn-toolkit2 仓的 CI 镜像复制 toolkit（Python 3.11），两份镜像的 toolkit 层逐字相同（docs/superpowers/specs/2026-11-30-rknn-model-zoo-cloudagent-env-design.md §3.4）。FROM 的 glibc 2.35 满足 toolkit 原生库所需的 GLIBC_2.34（spec §2.13.2）。本备选镜像相对自建 ubuntu:24.04 并无实质收益，与另外五个仓一样保留，作为可切换选项。
+# - 不要 COPY 项目源码：Cursor 会自行 checkout 正确的 commit 到工作区。
+# - FROM 同时锁定 tag 与 digest：tag（1.0）便于人读，digest 保证镜像内容字节级不可变（同一 tag 可被重推、digest 不会）。获取/更新 digest：docker buildx imagetools inspect luckfoxtech/luckfox_pico:1.0（Docker Hub 该仓库目前仅 1.0 一个 tag、2023-11-11 后未更新）。
+FROM luckfoxtech/luckfox_pico:1.0@sha256:915d44588085826cbeda4b969dbbe7d5e54bf779ba36cda3c5072ee9533e0417
+
+# DEBIAN_FRONTEND=noninteractive：无人值守安装，避免 tzdata/keyboard 交互卡住构建。仅构建期需要，用 ARG（不持久化到运行期）。
+ARG DEBIAN_FRONTEND=noninteractive
+# 刻意不设 ENV TZ（与自建 Dockerfile 的差异点、非遗漏）：官方镜像已把时区写进镜像本身（实测 tzdata 2023c 已装、/etc/localtime 与 /etc/timezone 均为 Asia/Hong_Kong），本就是 UTC+8，无需再用环境变量纠偏。自建版走的是另一条路：裸 ubuntu:24.04 连 tzdata 都没有（无 /etc/localtime），apt 把 tzdata 作为依赖拉进来后默认落到 Etc/UTC，故需靠 ENV TZ 在运行期指定。
+
+# ┌─ 平台会「自动安装」的包 ───────────────────────────────────────────────────
+# │ Cursor 在 Environment Build 阶段按容器内 /usr/local/share/vnc-desktop.Aptfile，
+# │ 以 `apt-get install --no-install-recommends` 安装下列包；Agent Run 时 desktop-init.sh 只负责启动桌面。
+# │ 2026-11-27 在 luckfox_pico_lvgl_example 仓的 Cloud Agent（自建 Ubuntu 24.04 镜像）复核：sha256=819987b7…，58 个包名与下列清单一致；本备选镜像未重新构建。
+# │   VNC     : tigervnc-standalone-server tigervnc-common tigervnc-tools
+# │   XFCE    : xfce4 xfce4-terminal xfce4-settings thunar
+# │   X11     : x11-utils x11-xserver-utils xdg-utils xdotool xclip procps
+# │   D-Bus   : dbus-x11 at-spi2-core
+# │   应用    : mousepad seahorse sudo ffmpeg
+# │   主题    : adwaita-icon-theme gnome-themes-extra gnome-keyring plank sassc libglib2.0-dev-bin libxml2-utils dconf-cli xz-utils
+# │   locale  : locales
+# │   字体    : xfonts-base xfonts-terminus fonts-noto fonts-wqy-microhei fonts-droid-fallback fonts-noto-color-emoji fonts-liberation fonts-croscore fonts-cantarell fonts-jetbrains-mono
+# │   桌面库  : libx11-dev libxkbfile-dev libsecret-1-dev libgbm-dev libnotify4 libnss3 libxss1
+# │   Mesa    : libgl1-mesa-dri libglx-mesa0 libgl1（Aptfile 原文单列「Mesa software rendering for WebGL」，分组同原文）
+# │ 本仓注释掉了 libsdl2-dev，Mesa 三包与 libgbm-dev 由平台在 Agent Run 前按 Aptfile 安装；本仓没有桌面 GUI。Aptfile 虽含 libgl1，docker build 与 CI 中没有平台这一步，toolkit 需要的 libgl1 仍由下方「toolkit 运行库」组安装。
+# │   Python  : python3-minimal python3-numpy
+# │   资产依赖: bash ca-certificates coreutils curl findutils gzip tar
+# │   浏览器  : google-chrome-stable（单独脚本 install-google-chrome 安装）
+# │ 平台 Build 步骤还会配置 git 身份与 SSH 提交签名（含 git-cleanup 子步骤）、把 gh 软链到 /usr/local/bin/gh、创建 /opt/cursor/artifacts；
+# │ Agent Run 启动时 artifacts 被替换为指向 /cursor/stores/self/artifacts 的链接。
+# │ ⚠️ 本仓没有 GUI，也不用桌面 computer use，但平台仍会装上述包。该清单只作 Cloud Agent 环境记录，不作为本文件 apt 取舍依据。
+# └──────────────────────────────────────────────────────────────────────────────
+
+# apt 取舍只看当前 FROM digest 的 dpkg：不在 FROM 则显式安装，已在 FROM 则不写。该官方镜像没有公布与 digest 绑定的包清单。2026-11-27 对该 digest 执行 docker run --rm --entrypoint dpkg-query luckfoxtech/luckfox_pico:1.0@sha256:915d44588085826cbeda4b969dbbe7d5e54bf779ba36cda3c5072ee9533e0417 -W（amd64，366 个包）：git / cmake / ca-certificates / pkg-config / vim / file / rsync / unzip / wget / xz-utils / openssh-client / openssl 与 gcc / g++ / make 已在 FROM，不写；下列包不在。
+# 下方 apt 包分组与 yuangezhizao/rknn-toolkit2 仓的同名文件相同，后者与 luckfox_pico_rknn_example、luckfox_pico_rkmpi_example、luckfox_pico_lvgl_example 仓逐组对齐（docs/superpowers/specs/2026-11-30-rknn-model-zoo-cloudagent-env-design.md §3.3）：先构建依赖（基础工具、平台引导、构建系统，本仓暂不安装、以注释保留的 ARM 交叉工具链、native 验证、32 位运行、preview 工具四组，以及文档检查），再 toolkit 运行库，最后 A / B / C 类；每组前一行组名注释，组内按字母序。被注释的包行由引入相应用途的 PR 取消注释。
+# - 基础工具    : sudo（容器内提权）。git 已在 FROM，本文件末尾的 git config 即依赖它；ca-certificates 已在 FROM，供运行期 https（git clone / curl / gh）。
+# - 平台引导    : curl —— Cursor 安装 exec-daemon 时用它从 S3 拉取 tar.gz，且该步早于平台按 Aptfile 补装 curl；本官方镜像（Ubuntu 22.04.3）实测不含 curl，不补装则环境启动会以 `curl: command not found` / exit 127 失败。curl 还被下一层拉 Tailscale 密钥使用。
+# - ARM 交叉工具链: 本仓暂不安装 gcc-arm-linux-gnueabihf、g++-arm-linux-gnueabihf（glibc，官方镜像未预装）。build-linux.sh -t rv1106 只支持 uClibc，3rdparty/ 也只有 armhf-uclibc 的 librknnmrt，要用 luckfox-pico SDK 的 uClibc 工具链；这两个 glibc 工具链编不出能在作者板子上运行的程序。为 RK356x 等 glibc 平台或 Luckfox 的 Ubuntu 固件编译的 PR 再取消注释（docs/superpowers/specs/2026-11-30-rknn-model-zoo-cloudagent-env-design.md Q4、Q6）。
+# - 构建系统    : build-essential（实测元包未装，但其依赖中只差 dpkg-dev —— gcc/g++/make/libc6-dev/binutils 本就齐全；装元包只为补齐这一项并与自建版口径一致）。cmake 已在 FROM（3.22.1）。
+# - native 验证 : 本仓暂不安装。lvgl 仓用于 native 渲染验证（libcjson-dev、libdrm-dev、libsdl2-dev、pkg-config）；本仓没有 native 构建。
+# - 32 位运行 : 本仓暂不安装 qemu-user。RV1106 demo 要打开板上 NPU，qemu 至多做加载冒烟；x86 上的推理用 toolkit 的模拟器即可。由引入该冒烟的 PR 评估并取消注释。
+# - preview 工具: 本仓暂不安装 imagemagick、xdotool、xvfb。lvgl 仓用于 GUI 截图、取色与点击；本仓没有桌面 GUI。xdotool 在 Cloud Agent 中仍由平台 Aptfile 安装。
+# - 文档检查  : python3-markdown-it（文档检查脚本 check-headings.py 依赖 markdown-it-py；脚本暂从 yuangezhizao/rknn-toolkit2 仓临时检出，见 docs/superpowers/AGENTS.md）。不在 FROM，FROM 已有 python3 3.10，即系统 python3，与 toolkit 的 3.11 互不影响；jammy 中为 1.1.0，依赖 python3-attr 一并装上，检查结果与 .cursor/Dockerfile 的 3.0.0 相同（luckfox_pico_rknn_example 仓 2026-11-27 实测）。
+# - toolkit 运行库: libgl1。toolkit 依赖的 opencv-python 要加载 libGL.so.1，FROM 没有；它要的 libgthread-2.0.so.0 由 FROM 已有的 libglib2.0-0 提供（yuangezhizao/rknn-toolkit2 仓环境 spec §2.10）。运行库由下游自己安装，是 rknn-toolkit2 仓「对下游的约定」的一项。
+# - A 类 iproute2 / jq：`ss` 与 JSON 摘要供 .cursor/start.sh 使用；FROM 没有。procps 已在 FROM，不重复。
+# - B 类 tcpdump / htop / neofetch：抓包与排查 CLI。vim/less/file 已在 FROM，不重复。neofetch 在 jammy universe；本 RUN 带 --no-install-recommends，避免拉上 neofetch 推荐的 chafa、w3m-img 等包。
+# - B 类 tree / iftop / iotop / screen / ncdu / traceroute / nmap / ngrep / conntrack / psmisc / fping / dmidecode：诊断 CLI。apt 写 conntrack（AlmaLinux 包名 conntrack-tools）；不写 conntrack-tools / conntrackd / iotop-c。nmap/ngrep/ncdu 等在 universe，与 neofetch 相同前提。
+# - C 类 通用 CLI：locales FROM 没有；其余通用 CLI（vim / file / rsync / unzip / wget / xz-utils / openssh-client / openssl）已在 FROM，不写。
+# - 公开 Dockerfile 层不安装 openssh-server：FROM 已有；活动镜像路径由 .cursor/install.sh 写入私有 Build 快照，本备选不在公开层再装一遍。
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      # 基础工具
+      sudo \
+      # 平台引导
+      curl \
+      # ARM 交叉工具链（本仓暂不安装，原因见上方说明）
+      # g++-arm-linux-gnueabihf gcc-arm-linux-gnueabihf \
+      # 构建系统
+      build-essential \
+      # native 验证（本仓暂不安装，原因见上方说明）
+      # libcjson-dev libdrm-dev libsdl2-dev \
+      # 32 位运行（本仓暂不安装，原因见上方说明）
+      # qemu-user \
+      # preview 工具（本仓暂不安装，原因见上方说明）
+      # imagemagick xdotool xvfb \
+      # 文档检查
+      python3-markdown-it \
+      # toolkit 运行库
+      libgl1 \
+      # A 类：start.sh 依赖
+      iproute2 jq \
+      # B 类：诊断 CLI
+      conntrack dmidecode fping htop iftop iotop ncdu neofetch ngrep \
+      nmap psmisc screen tcpdump traceroute tree \
+      # C 类：通用 CLI（其余已在 FROM）
+      locales \
+    && rm -rf /var/lib/apt/lists/*
+
+# ┌─ RKNN-Toolkit2 1.6.0：从 rknn-toolkit2 仓的 CI 镜像复制（spec docs/superpowers/specs/2026-11-30-rknn-model-zoo-cloudagent-env-design.md §3.4、Q5）──────────────────────────
+# │ 为什么不在本仓安装：toolkit 只在 yuangezhizao/rknn-toolkit2 安装一处，复制进来的 toolkit 文件与该仓镜像逐字节相同，升级依赖时本仓只换下面的 tag 与 digest。
+# │   该仓的 CI 镜像公开；下列路径、属主与依赖清单是它对下游的约定（该仓 .cursor/AGENTS.md「对下游的约定」，spec §2.9）。
+# │   安装方式、依赖约束、Python 版本与 uv 的取舍见该仓 .cursor/Dockerfile「RKNN-Toolkit2 1.6.0」一节。
+# │ 镜像引用同时写 tag 与 digest：
+# │   tag（37594ac1…）是该仓 .cursor/Dockerfile 内容的 SHA-256 前 32 位，便于找到构建它的 CI run；该仓每月无缓存重建并以同一 tag 推送，tag 会移动。
+# │   digest（sha256:ae88d2aa…）是镜像 manifest 的哈希，内容不变它就不变；两者同时写时 Docker 按 digest 拉取，这才是锁定。
+# │   必须锁定：本层以 root 复制，之后镜像会拿到 Tailscale 与 SSH 的 Secrets。
+# │ 更新（与该仓 CI 复用镜像前的核对相同）：
+# │   digest 取自该仓 dev 上 RKNN-Toolkit2 CI run 摘要页的「镜像」一行（IMAGE_REF@DIGEST），只取同一 run 中示例 job 通过的；
+# │   tag 取自同一 run 中 build-image 日志的「镜像标签（Dockerfile 内容 hash）= …」，或对该提交的 .cursor/Dockerfile 执行 sha256sum | cut -c1-32；
+# │   签名：gh attestation verify oci://ghcr.io/yuangezhizao/rknn-toolkit2-ci@<digest> --repo yuangezhizao/rknn-toolkit2 --source-ref refs/heads/dev \
+# │     --signer-workflow yuangezhizao/rknn-toolkit2/.github/workflows/rknn-toolkit2-ci.yml@refs/heads/dev --bundle-from-oci --format json，失败就不升级；
+# │     只写 --repo 是该仓 CI 所说的「宽松复验」，不能证明镜像由 dev 上的该 workflow 签名。
+# │   三处引用与两份 Dockerfile 一并改，并 diff 新旧 requirements.freeze.txt。
+# │ 路径（与该仓相同；venv 中写着绝对路径，必须原样复制到同一路径）：
+# │   /usr/local/bin/uv、uvx                       uv。
+# │   /opt/uv/python/                               uv 管理的 CPython 3.11。
+# │   /opt/rknn-toolkit2/venv/                      toolkit 与全部依赖，入口 bin/python；不进 PATH，系统 python3 不变。
+# │   /opt/rknn-toolkit2/requirements.freeze.txt    venv 的 uv pip freeze，供对比依赖变化。
+# │   /usr/local/bin/python3.11                     不复制，下方 ln -s 重建：COPY --from 会把作为源路径的符号链接解引用成普通文件，
+# │                                                 它能输出版本号，却因找不到标准库而无法初始化（spec §2.13.2）。
+# │ 冒烟：
+# │   python3.11 -c 'import ssl'：--version 不初始化解释器，发现不了上一条的问题；import ssl 会初始化解释器、从标准库目录导入 ssl.py，
+# │     并确认内建的 OpenSSL 可用（该发行版的 _ssl 是内建模块，不经 lib-dynload/，spec §3.4）。
+# │   uv pip check 与 from rknn.api import RKNN（会导入 cv2）：FROM 不兼容（缺运行库、glibc 太旧）时构建在这一层失败；运行库在上方 apt 层的「toolkit 运行库」组。
+# │ 复制的内容只取决于 digest，改动 apt 层不会让它重新下载。属主 root、对 ubuntu 只读；加调试用的包用 sudo -n /usr/local/bin/uv pip install --python /opt/rknn-toolkit2/venv …。
+# └──────────────────────────────────────────────────────────────────────────────
+COPY --from=ghcr.io/yuangezhizao/rknn-toolkit2-ci:37594ac1d1b373dce07ce995801d4728@sha256:ae88d2aa9401a3fd393f7fdfa99ca72dd670e0e0febe51b588a0871a19419871 /usr/local/bin/uv /usr/local/bin/uvx /usr/local/bin/
+COPY --from=ghcr.io/yuangezhizao/rknn-toolkit2-ci:37594ac1d1b373dce07ce995801d4728@sha256:ae88d2aa9401a3fd393f7fdfa99ca72dd670e0e0febe51b588a0871a19419871 /opt/uv/ /opt/uv/
+COPY --from=ghcr.io/yuangezhizao/rknn-toolkit2-ci:37594ac1d1b373dce07ce995801d4728@sha256:ae88d2aa9401a3fd393f7fdfa99ca72dd670e0e0febe51b588a0871a19419871 /opt/rknn-toolkit2/ /opt/rknn-toolkit2/
+RUN set -eu \
+    && ln -s /opt/uv/python/cpython-3.11-linux-x86_64-gnu/bin/python3.11 /usr/local/bin/python3.11 \
+    && python3.11 -c 'import ssl' \
+    && UV_NO_CACHE=1 /usr/local/bin/uv pip check --python /opt/rknn-toolkit2/venv \
+    && /opt/rknn-toolkit2/venv/bin/python -c 'from rknn.api import RKNN'
+
+# Tailscale 使用官方 Ubuntu 22.04 Jammy stable apt 仓库，不锁定版本；节点认证只在 Agent Run 的 start 阶段进行。本层与上方 apt RUN 一样带 --no-install-recommends。
+RUN install -d -m 0755 /usr/share/keyrings \
+    && curl -fsSL https://pkgs.tailscale.com/stable/ubuntu/jammy.noarmor.gpg \
+       -o /usr/share/keyrings/tailscale-archive-keyring.gpg \
+    && curl -fsSL https://pkgs.tailscale.com/stable/ubuntu/jammy.tailscale-keyring.list \
+       -o /etc/apt/sources.list.d/tailscale.list \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends tailscale \
+    && rm -rf /var/lib/apt/lists/*
+
+# Cursor 平台在运行时提供 ubuntu 用户；为 OpenSSH 登录后的提权固化免密 sudo，不在此镜像层安装 openssh-server。
+RUN printf '%s\n' 'ubuntu ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/ubuntu \
+    && chmod 0440 /etc/sudoers.d/ubuntu \
+    && visudo -cf /etc/sudoers.d/ubuntu
+
+# 允许对检出的工作区执行 git（避免 "detected dubious ownership" 报错）。
+RUN git config --system --add safe.directory '*'
+
+# Cloud Agent 默认运行用户。须写在 docker build 的全部 RUN 之后：USER 会改变后续 RUN 的身份，构建期没有 sudo -n -E。Ubuntu 22.04 官方容器镜像不预置 ubuntu，USER 之前须 useradd。
+RUN id -u ubuntu >/dev/null 2>&1 || useradd --create-home --shell /bin/bash ubuntu
+USER ubuntu
