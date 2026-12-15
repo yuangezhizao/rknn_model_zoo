@@ -1,7 +1,7 @@
 # rknn_model_zoo — Cloud Agent 环境设计规格
 
 - **日期**：2026-11-30
-- **状态**：已落地。V1–V5 在当前 VM 通过，验证证据与中途遇到的问题见 plan §5、§6；V6、V7 待合并后由作者在 Cursor 中核对
+- **状态**：已落地。V1–V5 在当前 VM 通过，验证证据与中途遇到的问题见 plan §5、§6；V6 与 V7 已在合并后为本 fork 启动的 Cloud Agent 中核对通过，tailnet SSH 作者已在其他仓验证过、不在本仓重复测试（GitHub Actions CI spec [`2026-12-15-rknn-model-zoo-github-actions-ci-design.md`](2026-12-15-rknn-model-zoo-github-actions-ci-design.md) §2.5）
 - **分支**：`pi/cloudagent-env`（起点 `dev` `837db8e`，即上游标签 `v2.5.0`），PR [#1](https://github.com/yuangezhizao/rknn_model_zoo/pull/1)
 - **范围来源**：作者要求为本 fork 补充 Cursor Cloud Agent 运行所需的文件，并评估「在 1.6.0 上使用 2.5.0 中的模型」是否可行。参考 luckfox_pico_lvgl_example（下称 lvgl 仓）PR #1–#3、#9，luckfox_pico_rkmpi_example（下称 rkmpi 仓）PR #1，luckfox_pico_rknn_example（下称 rknn 例程仓）PR #1，rknn-toolkit2（下称 toolkit 仓）PR #1、#2，优先参考 toolkit 仓
 - **参考实现**：toolkit 仓 [`dev` `cd8463e`](https://github.com/yuangezhizao/rknn-toolkit2/tree/cd8463e)（[PR #2](https://github.com/yuangezhizao/rknn-toolkit2/pull/2) 合入）：`.cursor/` 6 个文件、根 `AGENTS.md`、`.cursor/AGENTS.md`、`docs/superpowers/AGENTS.md`，以及公开的 CI 镜像 `ghcr.io/yuangezhizao/rknn-toolkit2-ci`

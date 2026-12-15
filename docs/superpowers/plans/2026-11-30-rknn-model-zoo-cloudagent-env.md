@@ -69,12 +69,12 @@
 
 ### Task 9：作者在 Cursor 中执行 V6、V7（合并后）
 
-合并前不要在 Cursor 中为本 fork 启动 Cloud Agent（spec §6）。
+合并前不要在 Cursor 中为本 fork 启动 Cloud Agent（spec §6）。结果见 GitHub Actions CI spec [`2026-12-15-rknn-model-zoo-github-actions-ci-design.md`](../specs/2026-12-15-rknn-model-zoo-github-actions-ci-design.md) §2.5。
 
-- [ ] 合并后为本 fork 首次启动 Cloud Agent，saved environment 的 **environment.json location** 指向本仓 `.cursor/environment.json`。
-- [ ] V6：首个 Build `SUCCEEDED`，`install.sh` exit 0；记录耗时（含拉取 toolkit 仓镜像）。
-- [ ] V7：`whoami` 为 `ubuntu`；`tailscale status --json` 的 `.Self.HostName` 为 `cursor-agent-for-rknn-model-zoo-<bcId 去掉 bc- 后的第一段>`（这是 Tailscale 节点名，不是系统主机名）；tailnet SSH 成功、`root` 被拒；在 Agent 本机（不经 Docker）照根 `AGENTS.md`「转换与构建」运行转换与交叉编译，结果与 §5.3、§5.4 一致。
-- [ ] 结果记入下一个 PR 的 spec 或 plan。
+- [x] 合并后为本 fork 首次启动 Cloud Agent，saved environment 的 **environment.json location** 指向本仓 `.cursor/environment.json`。
+- [x] V6：首个 Build `SUCCEEDED`，`install.sh` exit 0；记录耗时（含拉取 toolkit 仓镜像）。
+- [x] V7：`whoami` 为 `ubuntu`；`tailscale status --json` 的 `.Self.HostName` 为 `cursor-agent-for-rknn-model-zoo-<bcId 去掉 bc- 后的第一段>`（这是 Tailscale 节点名，不是系统主机名）；tailnet SSH 成功、`root` 被拒；在 Agent 本机（不经 Docker）照根 `AGENTS.md`「转换与构建」运行转换与交叉编译，结果与 §5.3、§5.4 一致。tailnet SSH 作者已在其他仓验证过，不在本仓重复测试；其余各项已核对。
+- [x] 结果记入下一个 PR 的 spec 或 plan。
 
 ## 5. 验证证据
 
