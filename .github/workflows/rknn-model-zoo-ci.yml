@@ -578,3 +578,67 @@ jobs:
           name: rknn_model_zoo_demos_rv1106_uclibc_on-ubuntu-24.04
           if-no-files-found: error
           path: demos-out/
+
+  shellcheck:
+    name: 🐚 ShellCheck
+    # 只做静态检查，不执行脚本；用 runner 预装的 shellcheck，不依赖 build-image，改 Dockerfile 的 PR 上也照常运行
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: 📤 检出本仓自己的目录（sparse）
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .cursor
+            .github
+            tests
+
+      - name: 🐚 检查本仓的 shell 脚本
+        shell: bash
+        run: |
+          set -euo pipefail
+          shellcheck --version
+          # -x -P SCRIPTDIR 跟随脚本中 source 的文件；默认级别（含 style），要求 0 条。
+          # 只查本仓独有的目录：上游的 38 个脚本（各示例的 download_model.sh、build-linux.sh 等）不在本仓维护范围（docs/superpowers/specs/2026-12-15-rknn-model-zoo-github-actions-ci-design.md §3.6）
+          mapfile -d '' files < <(git ls-files -z -- '.cursor/*.sh' '.github/*.sh' 'tests/*.sh')
+          printf '%s\n' "${files[@]}"
+          shellcheck -x -P SCRIPTDIR "${files[@]}"
+
+  doc-check:
+    name: 📝 文档检查
+    needs: build-image
+    # 按 docs/superpowers/AGENTS.md 检查全部 spec 与 plan 的编号，并运行检查器自身的样例；每次都完整运行，不按改动文件跳过。
+    # python3-markdown-it 由 CI 镜像提供（.cursor/Dockerfile「文档检查」组），改 Dockerfile 的 PR 上与其他容器 job 一同被跳过；schedule 也运行，验证新镜像
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: read
+    container:
+      image: ${{ needs.build-image.outputs.image }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+      # 同 convert-rv1106-models：镜像末尾 USER ubuntu，Actions 要求 job 容器为超级用户
+      options: --user 0
+    steps:
+      - name: 📤 检出文档与检查脚本（sparse）
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            docs
+            tests
+
+      - name: 📝 检查编号并运行样例
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 --version
+          python3 -c 'import markdown_it; print("markdown-it-py", markdown_it.__version__)'
+          python3 tests/tools/docs/check-headings.py
+          bash tests/tools/docs/check-samples.sh
