@@ -1,0 +1,644 @@
+name: RKNN Model Zoo CI
+
+on:
+  workflow_dispatch:
+    inputs:
+      force_rebuild:
+        description: 强制重建 CI 镜像（吸收 apt 安全更新，跳过“已存在则复用”）
+        type: boolean
+        default: false
+  schedule:
+    # 北京每月 1 日 08:00（UTC 00:00）自动强制重建 CI 镜像以吸收 apt 安全更新，并用新镜像转换模型、交叉编译 demo 与文档检查
+    - cron: '0 0 1 * *'
+  push:
+    branches:
+      - dev
+    paths-ignore:
+      - '**.md'
+  pull_request:
+    branches:
+      - dev
+
+concurrency:
+  # group 含 event_name：push / schedule / workflow_dispatch / pull_request 各自独立并发组，
+  # 避免月度 schedule 重建与 push(dev) 例程构建跨事件互相取消。
+  # 只有 pull_request 取消同组旧 run（只复用镜像、不推送，取消安全）；其余事件排队等前一个跑完：
+  # build-image 先推送正式 tag、下一步才签名，在两者之间被取消会留下无 attestation 的 tag，之后 dest-lock 一直失败
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # 有 RV1106 实现（cpp/rknpu2/*_rv1106_1103.cc）的示例，每行「示例 ONNX 文件名 SHA-256 模型字节数 align_surf 条数」；两个示例 job 共用。
+  # ONNX 的地址取自上游 download_model.sh。toolkit 锁定在 .cursor/Dockerfile 的 digest 上，字节数（在 SIZE_TOL 的容差内）与 align_surf 条数正常不变。
+  # 升级 toolkit digest、合并上游新标签后变了，确认合理再更新（docs/superpowers/specs/2026-12-15-rknn-model-zoo-github-actions-ci-design.md §2.1.1、Q3）。
+  MODELS: |
+    mobilenet mobilenetv2-12.onnx 10c7eccc10d48a50265ed7904e00673690d56d1653a8e1e90a4b2b69e5add47a 3907736 0
+    yolov5 yolov5s_relu.onnx 4811e423a87dfe3bc7a2c872c0b0af0db8385871954f56510a69dd75ffe2d086 7589747 0
+    yolov6 yolov6n.onnx fe2eed9e6f3e0f66acfd5a9a3eaf257664208e91df093ec6437eb2a94cd7fd95 5019979 0
+    yolov7 yolov7-tiny.onnx 94cb03ff92b8413cd46b1fedc1732af9b30600edea1840bf6ccb4c9fd7b6c511 6547659 0
+    yolov8 yolov8n.onnx 0c8716701f471067932b797eeb67c8e5db47c693c2557c881d7679ec12e21bc5 4026434 0
+    yolox yolox_s.onnx a39c8476d10c242298d6a8654cb29937a9cc3c062358f4d96367689df23d1796 10240272 0
+    yolov10 yolov10n.onnx 4a925bcb01b261ab97955bfe6c0dd5ad2e638f6db13198d4b6602750870603f6 3383690 1
+    yolo11 yolo11n.onnx 62a3751662e06c678debb54b113c211d918f245ea6d3aea0b09fc418b8fc7705 3795398 1
+    yolo26 yolo26s.onnx 88dbcad6f8e1e70e3c32dd3f86d37ab41ec52e5a65bc638407d44c6bee73bb6c 11380709 2
+    LPRNet lprnet.onnx c78e54070d0e2b8a6f8d548feb52b75321d5f464bcaadb679ec7ee31433cffa4 546791 0
+  # 每行「示例 板上状态」，只写进摘要；取自 docs/superpowers/specs/2026-11-30-rknn-model-zoo-cloudagent-env-design.md §2.12
+  BOARD_STATUS: |
+    mobilenet ✅ 可用
+    yolov5 ⚠️ demo 要改回旧的输出查询与后处理
+    yolov6 ✅ 可用
+    yolov7 ✅ 可用
+    yolov8 ✅ 可用
+    yolox ✅ 可用
+    yolov10 ❌ 注意力的 MatMul 落到 CPU，runtime 1.6.0 不支持
+    yolo11 ❌ 注意力的 MatMul 落到 CPU，runtime 1.6.0 不支持
+    yolo26 ❌ 注意力的 MatMul 落到 CPU，runtime 1.6.0 不支持
+    LPRNet ❌ Pow 等算子落到 CPU，runtime 1.6.0 不支持
+
+jobs:
+  build-image:
+    name: 🐳 构建 CI 镜像
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+      id-token: write       # actions/attest：Sigstore keyless 签名
+      attestations: write   # actions/attest：上传 attestation 到 GH API
+    outputs:
+      image: ${{ steps.build.outputs.image }}
+    steps:
+      - name: 📤 检出 .cursor/（sparse）
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          # tag 取 .cursor/Dockerfile 的内容哈希，构建上下文为 .cursor；Dockerfile 不 COPY 本仓的文件，不必检出 707 MB 的文件树
+          sparse-checkout: .cursor
+
+      - name: 🔐 登录 GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 🐳 构建/复用镜像并输出 digest
+        id: build
+        shell: bash
+        env:
+          # schedule（月度）或手动 force_rebuild 时强制重建，吸收 Dockerfile apt 包的安全更新
+          FORCE_REBUILD: ${{ github.event_name == 'schedule' || inputs.force_rebuild == true }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}   # gh attestation verify 需
+          EVENT_NAME: ${{ github.event_name }}    # 经 env 传入，避免分支名等直接插入脚本
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          # 本 job 照搬 rknn-toolkit2 仓 dev cd8463e 的同名 job（其底为 luckfox_pico_rknn_example 仓 dev 2bd2737、luckfox_pico_rkmpi_example 仓 dev cf2a0db 与 luckfox_pico_lvgl_example 仓 dev 11497f3）；注释中的「spec D12」「§9」指 lvgl 仓 PR #4 spec：
+          # https://github.com/yuangezhizao/luckfox_pico_lvgl_example/blob/11497f3d57d1e74eeade30a07e79a19c0f7f2369/docs/superpowers/specs/2026-09-21-lvgl-example-github-actions-ci-design.md
+          # 断言 digest 合法（sha256:<64hex>），否则 fail loud——防 jq 缺键返回字面量 null 静默下传（见 spec D12）
+          assert_digest() {  # $1=场景 $2=digest
+            [[ "$2" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "❌ ${1}: 非法 digest '${2}'（期望 sha256:<64hex>）——中止（fail loud）"; exit 1; }
+          }
+          dest_lock_or_die() {
+            # 验证 build provenance：signer 与 source 均锁定受保护的 dev 分支——feature 分支签发的 attestation 不被信任，防具写权限者从自有分支 dispatch 签恶意镜像绕过；单次验证、失败即 fail loud（不对瞬时故障重试）
+            # 保障边界见 spec D12 / §9：本验证防 registry 层投毒，不含防回滚/新鲜度、不替代 dev 分支治理
+            # 用 --format json：CI 非 TTY 下 gh「成功即静默」，唯 --format json 有输出；成功打印 jq 格式化的 verificationResult（完整解析结果：证书身份 + Rekor 时间戳 + statement，无 base64 bundle 噪音）
+            if OUT=$(gh attestation verify "oci://${IMAGE_REF}@${DIGEST}" \
+              --repo "${{ github.repository }}" \
+              --source-ref refs/heads/dev \
+              --signer-workflow "${{ github.repository }}/.github/workflows/rknn-model-zoo-ci.yml@refs/heads/dev" \
+              --bundle-from-oci --format json 2>&1); then
+              echo "✅ provenance 验证通过（signer/source=dev），复用（被验证的 digest 即下游所用）；验证详情："
+              echo "${OUT}" | jq '.[].verificationResult' 2>/dev/null || echo "${OUT}"
+            else
+              # 失败：打印 gh 报错 + 宽松复验（仅 --repo 作信任锚、不绑 signer/source）的完整 verificationResult，打印实际 signer/source 供对比
+              echo "❌ 复用镜像 build provenance 强验证（signer/source=dev）未通过——疑似复用投毒或验证服务不可用，拒绝使用并中止（fail loud）。gh 报错："
+              echo "${OUT}"
+              echo "  ↳ 宽松复验（仅 --repo 作信任锚、不绑 signer/source）该 digest attestation 的完整解析结果（对比实际 signer/source）："
+              gh attestation verify "oci://${IMAGE_REF}@${DIGEST}" --repo "${{ github.repository }}" --bundle-from-oci --format json 2>/dev/null \
+                | jq '.[].verificationResult' 2>/dev/null \
+                || echo "  （未取到 attestation：无签名，或 Sigstore/Rekor/GHCR 暂不可达）"
+              exit 1
+            fi
+          }
+          # 正式 tag 只能由 dev 构建并签名：非 dev 分支手动触发时只允许复用，强制重建与首建都在推送前拒绝。
+          # 否则 feature 分支签名的镜像会占用与 dev 相同的 Dockerfile 哈希 tag，之后 dev 与 PR 的 dest-lock 一直失败
+          require_dev() {  # $1=场景
+            [ "${GITHUB_REF}" = "refs/heads/dev" ] || { echo "❌ ${1}：正式镜像只在 dev 上构建并 attest，当前 ref 为 ${GITHUB_REF}——中止，不推送（fail loud）"; exit 1; }
+          }
+          OWNER=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          IMAGE_REF="ghcr.io/${OWNER}/rknn-model-zoo-ci"
+          TAG=$(sha256sum .cursor/Dockerfile | cut -c1-32)
+          echo "镜像标签（Dockerfile 内容 hash）= ${TAG}"
+          REBUILT=false
+          if [ "${GITHUB_EVENT_NAME}" = "pull_request" ]; then
+            echo "pull_request：只复用 dev 签名镜像，不构建、不推送"
+            if ! INSPECT_OUT=$(docker buildx imagetools inspect "${IMAGE_REF}:${TAG}" 2>&1); then
+              echo "❌ 无已存在镜像；可信镜像只在 dev 上构建"
+              echo "${INSPECT_OUT}"
+              exit 1
+            fi
+            echo "✅ ${IMAGE_REF}:${TAG} 已存在——先验证 build provenance 再复用（防 GHCR 复用投毒，见 spec D12）"
+            DIGEST=$(docker buildx imagetools inspect "${IMAGE_REF}:${TAG}" --format '{{json .Manifest.Digest}}' | xargs) \
+              || { echo "❌ 复用: imagetools inspect 取 Manifest.Digest 失败——中止（fail loud）"; exit 1; }
+            assert_digest "复用/inspect" "${DIGEST}"
+            dest_lock_or_die
+            SOURCE="复用（provenance 验证通过）"
+          elif [ "${FORCE_REBUILD}" = "true" ]; then
+            echo "🔁 强制重建（schedule 月度 / 手动 force_rebuild）：--no-cache 重跑 apt、跳过复用"
+            require_dev "force_rebuild"
+            # 一步 build+push，digest 取自构建产物（buildx metadata 的 containerimage.digest），绝不再按 mutable tag 二次 inspect——消除 push→inspect 之间被重指 tag 的 TOCTOU（见 spec D12）
+            docker buildx build --no-cache --push -f .cursor/Dockerfile -t "${IMAGE_REF}:${TAG}" --metadata-file /tmp/bx-meta.json .cursor
+            REBUILT=true
+            SOURCE="强制重建（--no-cache）"
+            DIGEST=$(jq -er '."containerimage.digest" // empty' /tmp/bx-meta.json) \
+              || { echo "❌ force_rebuild: buildx metadata 缺 containerimage.digest——中止（fail loud）"; exit 1; }
+            assert_digest "force_rebuild" "${DIGEST}"
+          elif INSPECT_OUT=$(docker buildx imagetools inspect "${IMAGE_REF}:${TAG}" 2>&1); then
+            echo "✅ ${IMAGE_REF}:${TAG} 已存在——先验证 build provenance 再复用（防 GHCR 复用投毒，见 spec D12）"
+            DIGEST=$(docker buildx imagetools inspect "${IMAGE_REF}:${TAG}" --format '{{json .Manifest.Digest}}' | xargs) \
+              || { echo "❌ 复用: imagetools inspect 取 Manifest.Digest 失败——中止（fail loud）"; exit 1; }
+            assert_digest "复用/inspect" "${DIGEST}"
+            dest_lock_or_die
+            SOURCE="复用（provenance 验证通过）"
+          else
+            # inspect 非零：tag 不存在，或 registry 网络/鉴权/5xx 等故障——一律回退可信重建（重建当前 checkout 的 Dockerfile、不放行未验证镜像）；打印 inspect 输出、不静默
+            echo "⚠️ imagetools inspect 未成功（tag 不存在，或 registry/网络/鉴权故障），回退到可信重建；inspect 输出如下："
+            echo "${INSPECT_OUT}"
+            require_dev "首建"
+            echo "🔨 构建并推送 ${IMAGE_REF}:${TAG}"
+            # 同上：一步 build+push + metadata digest，消除 push→inspect 的 TOCTOU
+            docker buildx build --push -f .cursor/Dockerfile -t "${IMAGE_REF}:${TAG}" --metadata-file /tmp/bx-meta.json .cursor
+            REBUILT=true
+            SOURCE="首建（tag 不存在或 inspect 失败）"
+            DIGEST=$(jq -er '."containerimage.digest" // empty' /tmp/bx-meta.json) \
+              || { echo "❌ 首建: buildx metadata 缺 containerimage.digest——中止（fail loud）"; exit 1; }
+            assert_digest "首建" "${DIGEST}"
+          fi
+          echo "镜像 digest = ${DIGEST}"
+          {
+            echo "image=${IMAGE_REF}@${DIGEST}"
+            echo "image_name=${IMAGE_REF}"
+            echo "digest=${DIGEST}"
+            echo "rebuilt=${REBUILT}"
+          } >> "$GITHUB_OUTPUT"
+          # 写入 run 摘要页，便于从 artifact 所在 run 追溯所用的镜像
+          {
+            echo "### 🐳 CI 镜像"
+            echo ""
+            echo "| 项 | 值 |"
+            echo "| --- | --- |"
+            echo "| 触发事件 | \`${EVENT_NAME}\` |"
+            echo "| 分支 | \`${REF_NAME}\` |"
+            echo "| 镜像来源 | ${SOURCE} |"
+            echo "| 镜像 | \`${IMAGE_REF}@${DIGEST}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 🔏 生成 build provenance attestation（仅新建镜像时；复用镜像的 provenance 已在上步验证）
+        if: steps.build.outputs.rebuilt == 'true'
+        uses: actions/attest@v4
+        with:
+          subject-name: ${{ steps.build.outputs.image_name }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+
+  convert-rv1106-models:
+    name: 🧪 转换 RV1106 模型 · rv1106 i8
+    needs: build-image
+    # schedule（月度）也运行：用同一 run 刚重建的镜像，当月即验证新镜像
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: read
+    container:
+      image: ${{ needs.build-image.outputs.image }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+      # 镜像末尾 USER ubuntu（Cloud Agent）；Actions 要求 job 容器为超级用户（官方文档写 root）。用 --user 0（数字 uid）覆盖，不用 --user root（按 passwd 名解析）。https://docs.github.com/en/actions/reference/workflows-and-actions/dockerfile-support#user
+      options: --user 0
+    env:
+      # mobilenet.py 导出后在模拟器推理 bell.jpg，TOP 5 的第一行；其余 4 行得分都是 0.00、顺序可能随 CPU 变化，不比较。
+      # 类别逐字比较，得分随 runner 的 CPU 型号变化（Intel Xeon 6975P-C 上为 0.98），按 SCORE_TOL 的容差比较（本仓 CI spec Q3）
+      EXPECTED_MOBILENET: '[494] score=0.99 class="n03017168 chime, bell, gong"'
+      SCORE_TOL: '0.02'
+      # 字节数随 runner 的 CPU 型号变化：AMD EPYC 7763 上 yolov5、yolov6、yolox、yolov10 与 Cloud Agent 中转换的差 4 字节，差在文件头第一段的长度字段（本仓 CI spec Q3）。
+      # 模型结构变化会差出几 KB 以上，容差取 64 字节。
+      SIZE_TOL: '64'
+    steps:
+      - name: 📤 检出 10 个示例与量化数据集（sparse）
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            examples/mobilenet
+            examples/yolov5
+            examples/yolov6
+            examples/yolov7
+            examples/yolov8
+            examples/yolox
+            examples/yolov10
+            examples/yolo11
+            examples/yolo26
+            examples/LPRNet
+            datasets
+
+      - name: 📋 核对示例清单
+        shell: bash
+        run: |
+          set -euo pipefail
+          # 有 RV1106 实现即有 cpp/rknpu2/*_rv1106_1103.cc；不看 CMakeLists.txt：yolov8_obb、yolov8_pose 引用了不存在的该文件。
+          # 用 git ls-tree 而不是 find：稀疏检出只有清单中的示例，合并上游新标签后新增的示例只在提交的树中
+          mapfile -t all < <(git ls-tree -r --name-only HEAD -- examples | sed -n 's#^examples/\([^/]*\)/cpp/rknpu2/[^/]*_rv1106_1103\.cc$#\1#p' | LC_ALL=C sort -u)
+          names=$(awk 'NF { print $1 }' <<<"${MODELS}")
+          bad=0
+          for d in "${all[@]}"; do
+            n=$(grep -cxF -- "${d}" <<<"${names}" || true)
+            [ "${n}" = 1 ] || { echo "::error::${d} 有 RV1106 实现，在 MODELS 中出现 ${n} 次，应恰好 1 次"; bad=1; }
+          done
+          for d in ${names}; do [[ " ${all[*]} " == *" ${d} "* ]] || { echo "::error::MODELS 中的 ${d} 没有 cpp/rknpu2/*_rv1106_1103.cc"; bad=1; }; done
+          [ "${bad}" = 0 ] || exit 1
+          echo "✅ ${#all[@]} 个有 RV1106 实现的示例都在 MODELS 中：${all[*]}"
+
+      - name: 📥 下载 ONNX
+        shell: bash
+        run: |
+          set -euo pipefail
+          # 每次下载并核对 SHA-256；网盘不稳定时可按 luckfox-pico 仓固件 workflow 的写法（actions/cache@v6）以 MODELS 的哈希为 key 缓存
+          mkdir -p /tmp/onnx; t0=$(date +%s)
+          while read -r ex onnx sha _; do
+            [ -n "${ex}" ] || continue
+            # 地址取自上游 download_model.sh 中以该文件名结尾的一行；上游改了地址或文件时 SHA-256 核对失败
+            mapfile -t urls < <(grep -oE "https?://[^[:space:]\"']+" "examples/${ex}/model/download_model.sh" | grep -E "/${onnx//./\\.}$" | sort -u)
+            [ "${#urls[@]}" = 1 ] || { echo "::error::examples/${ex}/model/download_model.sh 中以 ${onnx} 结尾的地址有 ${#urls[@]} 个，应为 1 个"; exit 1; }
+            s=$(date +%s)
+            curl -fsSL --retry 3 --retry-all-errors --connect-timeout 30 --max-time 300 -o "/tmp/onnx/${onnx}" "${urls[0]}"
+            echo "${sha}  /tmp/onnx/${onnx}" | sha256sum -c -
+            echo "${onnx}：$(stat -c %s "/tmp/onnx/${onnx}") 字节，$(( $(date +%s) - s )) 秒"
+          done <<<"${MODELS}"
+          echo "✅ $(find /tmp/onnx -name '*.onnx' | wc -l) 个 ONNX 下载并核对，共 $(( $(date +%s) - t0 )) 秒"
+
+      - name: 🧪 按 rv1106 i8 转换
+        shell: bash
+        run: |
+          set -euo pipefail
+          PY=/opt/rknn-toolkit2/venv/bin/python
+          "${PY}" --version
+          echo "runner CPU：$(grep -m1 '^model name' /proc/cpuinfo | cut -d: -f2- | sed 's/^ //')，$(nproc) 核"
+          /usr/local/bin/uv pip list --python "${PY}" 2>/dev/null | grep -iE '^(rknn-toolkit2|numpy|onnx|onnxruntime|opencv-python) '
+          out="${GITHUB_WORKSPACE}/models-out"; rm -rf "${out}"; mkdir -p "${out}"; : > "${out}/results.tsv"
+          failed=(); n=0
+          while read -r ex onnx _ want_size want_align; do
+            [ -n "${ex}" ] || continue
+            n=$((n + 1)); reasons=(); echo "::group::${ex}"
+            # 输出名同各转换脚本的默认值，也是 demo README 中的模型名
+            if [ "${ex}" = mobilenet ]; then name=mobilenet_v2; else name=${ex,,}; fi
+            model="examples/${ex}/model/${name}.rknn"; mkdir -p "${out}/${ex}"; log="${out}/${ex}/convert.log"; rm -f "${model}"
+            s=$(date +%s); rc=0
+            # 原样运行上游脚本；模型写进检出中的 model/，供交叉编译 job 打进部署目录，CI 检出是一次性的
+            if [ "${ex}" = mobilenet ]; then
+              # mobilenet.py 不看 --model，只要写死的 ../model/mobilenetv2-12.onnx 不存在就从网盘另下一份；先放入已核对的文件，免得用上未核对的下载
+              cp "/tmp/onnx/${onnx}" "examples/${ex}/model/${onnx}"
+              (cd "examples/${ex}/python" && "${PY}" mobilenet.py --model "../model/${onnx}" --target rv1106 --dtype i8 --output_path "../model/${name}.rknn" < /dev/null) > "${log}" 2>&1 || rc=$?
+            else
+              (cd "examples/${ex}/python" && "${PY}" convert.py "/tmp/onnx/${onnx}" rv1106 i8 "../model/${name}.rknn" < /dev/null) > "${log}" 2>&1 || rc=$?
+            fi
+            t=$(( $(date +%s) - s ))
+            tail -n 40 "${log}"
+            [ "${rc}" = 0 ] || reasons+=("退出码 ${rc}")
+            size="—"
+            # yolov10、yolo11、yolo26 的注意力在转换时报这一条，是板上失败的前兆；条数变化说明编译行为变了
+            align=$(grep -c 'align_surf overflow' "${log}" || true)
+            if [ -s "${model}" ]; then
+              size=$(stat -c %s "${model}")
+              grep -aq '"version":"1.6.0+81f21f4d"' "${model}" || reasons+=("头部不是 toolkit 1.6.0+81f21f4d")
+              d=$(( size - want_size )); [ "${d#-}" -le "${SIZE_TOL}" ] || reasons+=("${size} 字节，应为 ${want_size} ± ${SIZE_TOL}")
+              cp "${model}" "${out}/${ex}/"
+            else
+              reasons+=("没有导出 ${name}.rknn")
+            fi
+            [ "${align}" = "${want_align}" ] || reasons+=("align_surf overflow! ${align} 条，应为 ${want_align}")
+            if [ "${ex}" = mobilenet ]; then
+              top1=$( (grep -aA1 -- '-----TOP 5-----' "${log}" || true) | grep -am1 '^\[' || true)
+              echo "top-1：${top1}"
+              re='^\[([0-9]+)\] score=([0-9]+\.[0-9]+) class="(.*)"$'
+              [[ "${EXPECTED_MOBILENET}" =~ ${re} ]] || { echo "::error::EXPECTED_MOBILENET 的格式不对"; exit 1; }
+              want=("${BASH_REMATCH[@]}")
+              if [[ "${top1}" =~ ${re} ]] && [ "${BASH_REMATCH[1]}|${BASH_REMATCH[3]}" = "${want[1]}|${want[3]}" ] \
+                && awk -v a="${BASH_REMATCH[2]}" -v b="${want[2]}" -v t="${SCORE_TOL}" 'BEGIN { d = a - b; if (d < 0) d = -d; exit !(d <= t + 1e-9) }'; then :
+              else reasons+=("top-1 为「${top1}」，应为 EXPECTED_MOBILENET 的类别、得分 ± ${SCORE_TOL}"); fi
+            fi
+            why=""; for r in "${reasons[@]}"; do why+="${why:+；}${r}"; done
+            printf '%s\t%s\t%s\t%s\t%s\t%s\n' "${ex}" "${#reasons[@]}" "${t}" "${size}" "${align}" "${why}" >> "${out}/results.tsv"
+            echo "::endgroup::"
+            echo "${ex}：${t} 秒，${#reasons[@]} 个问题"
+            if [ "${#reasons[@]}" -gt 0 ]; then echo "::error::${ex}：${why}"; failed+=("${ex}"); fi
+          done <<<"${MODELS}"
+          [ "${#failed[@]}" -eq 0 ] || { echo "❌ ${#failed[@]}/${n} 个示例未通过：${failed[*]}"; exit 1; }
+          echo "✅ ${n} 个示例全部通过"
+
+      - name: 📝 生成 SUMMARY.md
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          IMAGE: ${{ needs.build-image.outputs.image }}
+        run: |
+          set -euo pipefail
+          out="${GITHUB_WORKSPACE}/models-out"; mkdir -p "${out}"; touch "${out}/results.tsv"
+          {
+            echo "# RV1106 模型转换（rv1106 i8）"
+            echo ""
+            echo "镜像 \`${IMAGE}\`，toolkit \`1.6.0+81f21f4d\`。模拟器结果不代表 NPU 上的精度与速度，板上行为要用物理板子验证。"
+            echo ""
+            echo "runner CPU：$(grep -m1 '^model name' /proc/cpuinfo | cut -d: -f2- | sed 's/^ //')，$(nproc) 核。"
+            echo ""
+            echo "| 示例 | 结果 | 耗时（秒） | 模型（字节） | align_surf | 板上（1.6.0） | 说明 |"
+            echo "| --- | --- | --- | --- | --- | --- | --- |"
+            while IFS=$'\t' read -r ex nbad t size align why; do
+              board=$(awk -v e="${ex}" '$1 == e { $1 = ""; sub(/^ /, ""); print }' <<<"${BOARD_STATUS}")
+              if [ "${nbad}" = 0 ]; then r="✅"; else r="❌"; fi
+              echo "| \`${ex}\` | ${r} | ${t} | ${size} | ${align} | ${board} | ${why} |"
+            done < "${out}/results.tsv"
+            [ -s "${out}/results.tsv" ] || echo "| — | 未运行 | — | — | — | — | 前面的步骤失败，见日志 |"
+          } > "${out}/SUMMARY.md"
+          rm -f "${out}/results.tsv"
+          cat "${out}/SUMMARY.md" >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: 📦 上传模型与日志
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: rknn_model_zoo_models_rv1106_i8
+          if-no-files-found: error
+          path: models-out/
+
+  build-rv1106-demos:
+    name: 🛠️ RV1106 demo · uClibc
+    needs: [build-image, convert-rv1106-models]
+    # schedule（月度）也编译：用同一 run 刚重建的镜像与刚转换的模型
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: read
+    container:
+      image: ${{ needs.build-image.outputs.image }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+      # 同 convert-rv1106-models：镜像末尾 USER ubuntu，Actions 要求 job 容器为超级用户
+      options: --user 0
+    steps:
+      - name: 📤 检出 10 个示例与编译依赖（sparse）
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          # build-linux.sh 在根目录，cone 模式总会检出。libsndfile：utils/audio_utils.c 要它的头文件，每个 demo 都编 utils/。
+          # opencv-linux-armhf：LPRNet 的 CMakeLists.txt 要 find_package(OpenCV REQUIRED)。不检出 opencv 的 Android 与 aarch64 部分（共 481 MB）。
+          sparse-checkout: |
+            examples/mobilenet
+            examples/yolov5
+            examples/yolov6
+            examples/yolov7
+            examples/yolov8
+            examples/yolox
+            examples/yolov10
+            examples/yolo11
+            examples/yolo26
+            examples/LPRNet
+            3rdparty/rknpu2
+            3rdparty/librga
+            3rdparty/jpeg_turbo
+            3rdparty/stb_image
+            3rdparty/timer
+            3rdparty/allocator
+            3rdparty/libsndfile
+            3rdparty/opencv/opencv-linux-armhf
+            utils
+
+      - name: 🧰 检出 uClibc 工具链（sparse）
+        uses: actions/checkout@v7
+        with:
+          repository: yuangezhizao/luckfox-pico
+          ref: dev
+          path: luckfox-pico
+          persist-credentials: false
+          sparse-checkout: tools/linux/toolchain
+          sparse-checkout-cone-mode: true
+
+      - name: 📥 取转换好的模型
+        uses: actions/download-artifact@v8
+        with:
+          name: rknn_model_zoo_models_rv1106_i8
+          path: models-in
+
+      - name: 🛠️ 交叉编译
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "luckfox-pico SHA=$(git -C luckfox-pico rev-parse HEAD)"
+          # build-linux.sh 在该变量为空或编译器不存在时打印提示后以 0 退出，先确认编译器存在
+          export GCC_COMPILER="${GITHUB_WORKSPACE}/luckfox-pico/tools/linux/toolchain/arm-rockchip830-linux-uclibcgnueabihf/bin/arm-rockchip830-linux-uclibcgnueabihf"
+          test -x "${GCC_COMPILER}-gcc" || { echo "::error::找不到 ${GCC_COMPILER}-gcc"; exit 1; }
+          "${GCC_COMPILER}-gcc" --version | head -1
+          # 与 convert-rv1106-models 相同的清单核对
+          mapfile -t all < <(git ls-tree -r --name-only HEAD -- examples | sed -n 's#^examples/\([^/]*\)/cpp/rknpu2/[^/]*_rv1106_1103\.cc$#\1#p' | LC_ALL=C sort -u)
+          names=$(awk 'NF { print $1 }' <<<"${MODELS}")
+          bad=0
+          for d in "${all[@]}"; do
+            n=$(grep -cxF -- "${d}" <<<"${names}" || true)
+            [ "${n}" = 1 ] || { echo "::error::${d} 有 RV1106 实现，在 MODELS 中出现 ${n} 次，应恰好 1 次"; bad=1; }
+          done
+          for d in ${names}; do [[ " ${all[*]} " == *" ${d} "* ]] || { echo "::error::MODELS 中的 ${d} 没有 cpp/rknpu2/*_rv1106_1103.cc"; bad=1; }; done
+          [ "${bad}" = 0 ] || exit 1
+          failed=(); n=0
+          for ex in ${names}; do
+            n=$((n + 1)); echo "::group::${ex}"
+            # CMakeLists.txt 把 model/*.rknn 装进部署目录，先放入模型，部署目录即带模型的完整包
+            mapfile -t models < <(find "models-in/${ex}" -maxdepth 1 -name '*.rknn' 2>/dev/null)
+            if [ "${#models[@]}" != 1 ]; then
+              echo "::endgroup::"; echo "::error::models-in/${ex}/ 中有 ${#models[@]} 个 .rknn，应为 1 个"; failed+=("${ex}"); continue
+            fi
+            cp "${models[0]}" "examples/${ex}/model/"
+            # 原样运行上游脚本，即根 AGENTS.md 的命令；build/、install/ 写在检出目录中，CI 检出是一次性的
+            if bash build-linux.sh -t rv1106 -a armhf -d "${ex}"; then
+              echo "::endgroup::"
+            else
+              echo "::endgroup::"; echo "::error::${ex} 编译失败，日志见上方同名分组"; failed+=("${ex}")
+            fi
+          done
+          [ "${#failed[@]}" -eq 0 ] || { echo "❌ ${#failed[@]}/${n} 个示例编译失败：${failed[*]}"; exit 1; }
+          echo "✅ ${n} 个示例编译成功"
+
+      - name: ✅ 兼容性检查（uClibc）
+        shell: bash
+        run: |
+          set -euo pipefail
+          err() { echo "::error file=${1}::${2}"; bad=1; }
+          # $1=文件 $2=exe|lib：lib/ 中的 .so 没有 interpreter。uClibc 不查版本上限：工具链与板上的 libc 出自同一 SDK。
+          # 不查 RPATH：上游有的写 $ORIGIN/lib、有的写不存在的 $ORIGIN/../lib，板上用 LD_LIBRARY_PATH 运行
+          check() {
+            local f=$1 kind=$2 bad=0 hdr interp needed
+            test -s "${f}" || { err "${f}" "产物不存在或为空"; return 1; }
+            hdr=$(readelf -h "${f}"); echo "${f}"; grep -E 'Class|Machine' <<<"${hdr}"
+            grep -q 'Class:.*ELF32' <<<"${hdr}" || err "${f}" "不是 ELF32"
+            grep -q 'Machine:.*ARM' <<<"${hdr}" || err "${f}" "不是 ARM"
+            if [ "${kind}" = exe ]; then
+              interp=$(readelf -l "${f}" | sed -n 's/.*\[Requesting program interpreter: \(.*\)\]/\1/p'); echo "interpreter: ${interp}"
+              [ "${interp}" = /lib/ld-uClibc.so.0 ] || err "${f}" "interpreter 为「${interp}」，应为 /lib/ld-uClibc.so.0"
+            fi
+            needed=$(readelf -d "${f}" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p'); echo "NEEDED: $(tr '\n' ' ' <<<"${needed}")"
+            grep -qxF libc.so.0 <<<"${needed}" || err "${f}" "NEEDED 中没有 libc.so.0"
+            if grep -qxF libc.so.6 <<<"${needed}"; then err "${f}" "NEEDED 中有 glibc 的 libc.so.6"; fi
+            return "${bad}"
+          }
+          failed=(); n=0
+          # 每个示例一行「示例 可执行文件数 .so 数 结果 librknnmrt 版本」，供 run 摘要使用
+          : > demos-compat.tsv
+          mapfile -t names < <(awk 'NF { print $1 }' <<<"${MODELS}")
+          for ex in "${names[@]}"; do
+            n=$((n + 1)); dir="install/rv1106_linux_armhf/rknn_${ex}_demo"; ok=1; nso=0; ver="—"; echo "::group::${ex}"
+            mapfile -t exes < <(find "${dir}" -maxdepth 1 -type f -perm -u+x 2>/dev/null | LC_ALL=C sort)
+            [ "${#exes[@]}" -gt 0 ] || { echo "::error::${dir} 中没有可执行文件"; ok=0; }
+            for f in "${exes[@]}"; do check "${f}" exe || ok=0; done
+            for so in "${dir}"/lib/*.so; do [ -e "${so}" ] || continue; nso=$((nso + 1)); check "${so}" lib || ok=0; done
+            # 部署目录中的模型应与转换 job 的产物逐字节相同
+            for m in models-in/"${ex}"/*.rknn; do
+              cmp "${m}" "${dir}/model/$(basename "${m}")" || { echo "::error file=${dir}/model/$(basename "${m}")::与转换 job 的模型不同或缺失"; ok=0; }
+            done
+            if [ -f "${dir}/lib/librknnmrt.so" ]; then
+              ver=$(strings "${dir}/lib/librknnmrt.so" | awk -F'librknnmrt version: ' 'NF > 1 && v == "" { v = $2 } END { print (v == "" ? "未知" : v) }')
+            fi
+            echo "librknnmrt：${ver}"
+            # 作者板子的固件是 runtime 1.6.0；dev 的 3rdparty/rknpu2/ 固定为 1.6.0 之前只告警，固定之后改为不符即失败。缺文件或取不到版本是错误
+            if [ "${ver}" = "—" ] || [ "${ver}" = 未知 ]; then
+              echo "::error file=${dir}/lib/librknnmrt.so::${ex} 缺少 librknnmrt.so 或取不到版本"; ok=0
+            elif [[ "${ver}" != 1.6.0* ]]; then
+              echo "::warning file=${dir}/lib/librknnmrt.so::${ex} 的 librknnmrt 为 ${ver}，在 runtime 1.6.0 的板子上不能运行"
+            fi
+            echo "::endgroup::"; [ "${ok}" = 1 ] || failed+=("${ex}")
+            printf '%s\t%s\t%s\t%s\t%s\n' "${ex}" "${#exes[@]}" "${nso}" "${ok}" "${ver}" >> demos-compat.tsv
+          done
+          [ "${#failed[@]}" -eq 0 ] || { echo "❌ ${#failed[@]}/${n} 个示例未通过兼容性检查：${failed[*]}"; exit 1; }
+          echo "✅ ${n} 个示例通过兼容性检查"
+
+      - name: 🔐 收集产物并生成 SHA256 校验和
+        shell: bash
+        run: |
+          set -euo pipefail
+          out=demos-out; rm -rf "${out}"; mkdir -p "${out}"
+          mapfile -t names < <(awk 'NF { print $1 }' <<<"${MODELS}")
+          for ex in "${names[@]}"; do cp -a "install/rv1106_linux_armhf/rknn_${ex}_demo" "${out}/"; done
+          cd "${out}"
+          # 部署目录中有 lib/、model/ 子目录，按相对路径递归计算
+          mapfile -t files < <(find . -type f ! -name SHA256SUMS -printf '%P\n' | LC_ALL=C sort)
+          sha256sum -- "${files[@]}" > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: 📝 写入 run 摘要
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gcc="luckfox-pico/tools/linux/toolchain/arm-rockchip830-linux-uclibcgnueabihf/bin/arm-rockchip830-linux-uclibcgnueabihf-gcc"
+          sha=$(git -C luckfox-pico rev-parse --short=7 HEAD 2>/dev/null || echo "未检出")
+          ver=$("${gcc}" --version 2>/dev/null | head -1 || echo "找不到 gcc")
+          {
+            echo "# RV1106 demo（uClibc）"
+            echo ""
+            echo "工具链 \`yuangezhizao/luckfox-pico@${sha}\`，${ver}。部署目录带 convert-rv1106-models 转换的模型；只检查 ELF 与动态链接，板上行为要用物理板子验证。"
+            echo ""
+            echo "| 示例 | 可执行文件 | lib/*.so | 兼容性检查 | librknnmrt | 板上（1.6.0） |"
+            echo "| --- | --- | --- | --- | --- | --- |"
+            if [ -s demos-compat.tsv ]; then
+              while IFS=$'\t' read -r ex nexe nso ok rt; do
+                board=$(awk -v e="${ex}" '$1 == e { $1 = ""; sub(/^ /, ""); print }' <<<"${BOARD_STATUS}")
+                if [ "${ok}" = 1 ]; then r="✅"; else r="❌"; fi
+                if [ "${rt}" = "—" ] || [ "${rt}" = 未知 ]; then rt="❌ ${rt}"; elif [[ "${rt}" != 1.6.0* ]]; then rt="⚠️ ${rt}"; fi
+                echo "| \`${ex}\` | ${nexe} | ${nso} | ${r} | ${rt} | ${board} |"
+              done < demos-compat.tsv
+            else
+              mapfile -t names < <(awk 'NF { print $1 }' <<<"${MODELS}")
+              for ex in "${names[@]}"; do echo "| \`${ex}\` | — | — | 未运行（编译失败，见日志） | — | — |"; done
+            fi
+            if [ -s demos-compat.tsv ] && awk -F'\t' '$5 != "—" && $5 != "未知" && $5 !~ /^1\.6\.0/ { f = 1 } END { exit !f }' demos-compat.tsv; then
+              echo ""
+              echo "⚠️ librknnmrt 不是 1.6.0 的部署目录不能在 runtime 1.6.0 的板子上运行；dev 的 3rdparty/rknpu2/ 固定为 1.6.0 之前都是这样。"
+            fi
+            if [ -s demos-out/SHA256SUMS ]; then
+              echo ""
+              echo "artifact \`rknn_model_zoo_demos_rv1106_uclibc_on-ubuntu-24.04\`：$(wc -l < demos-out/SHA256SUMS) 个文件，校验和见其中的 \`SHA256SUMS\`。"
+            fi
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: 📦 上传产物
+        uses: actions/upload-artifact@v7
+        with:
+          name: rknn_model_zoo_demos_rv1106_uclibc_on-ubuntu-24.04
+          if-no-files-found: error
+          path: demos-out/
+
+  shellcheck:
+    name: 🐚 ShellCheck
+    # 只做静态检查，不执行脚本；用 runner 预装的 shellcheck，不依赖 build-image，改 Dockerfile 的 PR 上也照常运行
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: 📤 检出本仓自己的目录（sparse）
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .cursor
+            .github
+            tests
+
+      - name: 🐚 检查本仓的 shell 脚本
+        shell: bash
+        run: |
+          set -euo pipefail
+          shellcheck --version
+          # -x -P SCRIPTDIR 跟随脚本中 source 的文件；默认级别（含 style），要求 0 条。
+          # 只查本仓独有的目录：上游的 38 个脚本（各示例的 download_model.sh、build-linux.sh 等）不在本仓维护范围（docs/superpowers/specs/2026-12-15-rknn-model-zoo-github-actions-ci-design.md §3.6）
+          mapfile -d '' files < <(git ls-files -z -- '.cursor/*.sh' '.github/*.sh' 'tests/*.sh')
+          printf '%s\n' "${files[@]}"
+          shellcheck -x -P SCRIPTDIR "${files[@]}"
+
+  doc-check:
+    name: 📝 文档检查
+    needs: build-image
+    # 按 docs/superpowers/AGENTS.md 检查全部 spec 与 plan 的编号，并运行检查器自身的样例；每次都完整运行，不按改动文件跳过。
+    # python3-markdown-it 由 CI 镜像提供（.cursor/Dockerfile「文档检查」组），改 Dockerfile 的 PR 上与其他容器 job 一同被跳过；schedule 也运行，验证新镜像
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: read
+    container:
+      image: ${{ needs.build-image.outputs.image }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+      # 同 convert-rv1106-models：镜像末尾 USER ubuntu，Actions 要求 job 容器为超级用户
+      options: --user 0
+    steps:
+      - name: 📤 检出文档与检查脚本（sparse）
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            docs
+            tests
+
+      - name: 📝 检查编号并运行样例
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 --version
+          python3 -c 'import markdown_it; print("markdown-it-py", markdown_it.__version__)'
+          python3 tests/tools/docs/check-headings.py
+          bash tests/tools/docs/check-samples.sh
