@@ -6,8 +6,8 @@
 # - Cloud Agent 本身就运行在「一个容器」里；本 Dockerfile 只是「声明这个容器长什么样」，并非 docker-in-docker。本仓安装 Tailscale，Agent Run 使用 kernel 模式（luckfox_pico_lvgl_example 仓 docs/superpowers/specs/2026-10-06-lvgl-example-cloudagent-align-luckfox-pico-design.md §3.2；理由见 luckfox-pico 08-30 spec §2.1）；Cursor 官方 userspace 路径只作回退。
 # - 本仓是 airockchip/rknn_model_zoo 的 fork，dev = 上游标签 v2.5.0 + 本仓改动：在 RKNN-Toolkit2 1.6.0 与 runtime 1.6.0 上使用 v2.5.0 中支持 RV1106 的示例（Luckfox Pico 固件的 librknnmrt 是 1.6.0，只能加载 1.6.0 及更早的 toolkit 转出的模型）。
 #     · toolkit 从 yuangezhizao/rknn-toolkit2 仓的 CI 镜像复制（下方「RKNN-Toolkit2 1.6.0」一节）；除这一节外，本文件的非注释行与该仓的同名文件相同（docs/superpowers/specs/2026-11-30-rknn-model-zoo-cloudagent-env-design.md §3.3）。
-#     · RV1106 demo 用 luckfox-pico SDK 的 uClibc 工具链交叉编译（按 AGENTS.md 稀疏检出，不进镜像，spec Q6），本镜像只提供 CMake 与 make。
-#     · 本仓不改上游文件，只新增 .cursor/、docs/ 与 AGENTS.md。
+#     · RV1106 demo 用 luckfox-pico SDK 的 uClibc 工具链交叉编译（按 AGENTS.md 稀疏检出，不进镜像，spec Q6；CI 的 build-rv1106-demos 同样从 luckfox-pico 仓稀疏检出），本镜像只提供 CMake 与 make。
+#     · 本仓不改上游文件，只新增 .cursor/、.github/、docs/superpowers/、tests/ 与 AGENTS.md。
 # - 基于 ubuntu:24.04（贴合默认 Cloud Agent 与本机 24.04 LTS）：官方仅就 computer use 声明镜像须为 Debian/Ubuntu 系；本仓不做 computer use、也没有桌面 GUI，选 Ubuntu 基底是为贴合默认环境与 apt 生态，并与 luckfox_pico_rknn_example、luckfox_pico_rkmpi_example、luckfox_pico_lvgl_example 仓同构。
 # - 不要 COPY 项目源码：Cursor 会自行 checkout 正确的 commit 到工作区。
 # - FROM 同时锁定 tag 与 digest：tag（24.04）便于人读，digest 保证镜像内容字节级不可变。
@@ -43,7 +43,7 @@ ENV TZ=Asia/Shanghai
 # └──────────────────────────────────────────────────────────────────────────────
 
 # apt 取舍只看当前 FROM digest 的 dpkg：不在 FROM 则显式安装，已在 FROM 则不写。2026-11-27 对该 digest 执行 docker run --rm --entrypoint dpkg-query ubuntu:24.04@sha256:4fbb8e6a8395de5a7550b33509421a2bafbc0aab6c06ba2cef9ebffbc7092d90 -W（amd64，92 个包），下列包均不在 FROM。
-# 下方 apt 包分组与 yuangezhizao/rknn-toolkit2 仓的同名文件相同，后者与 luckfox_pico_rknn_example、luckfox_pico_rkmpi_example、luckfox_pico_lvgl_example 仓逐组对齐（docs/superpowers/specs/2026-11-30-rknn-model-zoo-cloudagent-env-design.md §3.3）：先构建依赖（基础工具、平台引导、构建系统，本仓暂不安装、以注释保留的 ARM 交叉工具链、native 验证、32 位运行、preview 工具四组，以及文档检查），再 toolkit 运行库，最后 A / B / C 类；每组前一行组名注释，组内按字母序。被注释的包行由引入相应用途的 PR 取消注释。
+# 下方 apt 包分组与 yuangezhizao/rknn-toolkit2 仓的同名文件相同，后者与 luckfox_pico_rknn_example、luckfox_pico_rkmpi_example、luckfox_pico_lvgl_example 仓逐组对齐（docs/superpowers/specs/2026-11-30-rknn-model-zoo-cloudagent-env-design.md §3.3；CI 用本镜像的情况见 docs/superpowers/specs/2026-12-15-rknn-model-zoo-github-actions-ci-design.md §3.9）：先构建依赖（基础工具、平台引导、构建系统，本仓暂不安装、以注释保留的 ARM 交叉工具链、native 验证、32 位运行、preview 工具四组，以及文档检查），再 toolkit 运行库，最后 A / B / C 类；每组前一行组名注释，组内按字母序。被注释的包行由引入相应用途的 PR 取消注释。
 # - 基础工具    : git（构建期即需——本文件末尾的 git config 依赖它）、sudo（容器内提权）、ca-certificates（运行期 https：git clone / curl / gh；注意 Ubuntu 官方 apt 源走 http，本行 apt 自身并不需要它）。
 # - 平台引导    : curl（Cursor 安装 exec-daemon 时用它从 S3 拉取 tar.gz；该步早于平台按 Aptfile 补装 curl，故必须镜像内自带——ubuntu:24.04 基础镜像默认不含 curl）；curl 还被下一层拉 Tailscale 密钥使用。
 # - ARM 交叉工具链: 本仓暂不安装 gcc-arm-linux-gnueabihf、g++-arm-linux-gnueabihf。build-linux.sh -t rv1106 只支持 uClibc，3rdparty/ 也只有 armhf-uclibc 的 librknnmrt，要用 luckfox-pico SDK 的 uClibc 工具链；这两个 glibc 工具链编不出能在作者板子上运行的程序。为 RK356x 等 glibc 平台或 Luckfox 的 Ubuntu 固件编译的 PR 再取消注释（docs/superpowers/specs/2026-11-30-rknn-model-zoo-cloudagent-env-design.md Q4、Q6）。
@@ -51,7 +51,7 @@ ENV TZ=Asia/Shanghai
 # - native 验证 : 本仓暂不安装。lvgl 仓用于 native 渲染验证（libcjson-dev、libdrm-dev、libsdl2-dev、pkg-config）；本仓没有 native 构建。
 # - 32 位运行 : 本仓暂不安装 qemu-user。RV1106 demo 要打开板上 NPU，qemu 至多做加载冒烟；x86 上的推理用 toolkit 的模拟器即可。由引入该冒烟的 PR 评估并取消注释。
 # - preview 工具: 本仓暂不安装 imagemagick、xdotool、xvfb。lvgl 仓用于 GUI 截图、取色与点击；本仓没有桌面 GUI。xdotool 在 Cloud Agent 中仍由平台 Aptfile 安装。
-# - 文档检查  : python3-markdown-it（文档检查脚本 check-headings.py 依赖 markdown-it-py；脚本暂从 yuangezhizao/rknn-toolkit2 仓临时检出，见 docs/superpowers/AGENTS.md）。不在 FROM，FROM 也没有 python3，由本包的依赖装上 3.12，即系统 python3，与 toolkit 的 3.11 互不影响；noble 中为 3.0.0。
+# - 文档检查  : python3-markdown-it（tests/tools/docs/check-headings.py 依赖 markdown-it-py，CI 的 doc-check 在本镜像中运行它）。不在 FROM，FROM 也没有 python3，由本包的依赖装上 3.12，即系统 python3，与 toolkit 的 3.11 互不影响；noble 中为 3.0.0。
 # - toolkit 运行库: libgl1、libglib2.0-0t64。toolkit 依赖的 opencv-python 要加载 libGL.so.1 与 libgthread-2.0.so.0，FROM 都没有；缺少时转换报 ImportError（yuangezhizao/rknn-toolkit2 仓环境 spec §2.4）。运行库由下游自己安装，是 rknn-toolkit2 仓「对下游的约定」的一项。
 # - A 类 iproute2 / jq：`ss` 与 JSON 摘要供 .cursor/start.sh 使用；FROM 没有。procps 已在 FROM，不重复。
 # - B 类 tcpdump / htop / neofetch：抓包与排查 CLI。neofetch 在 universe；本 RUN 带 --no-install-recommends，避免拉上 neofetch 推荐的 chafa、w3m-img 等包。
